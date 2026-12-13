@@ -7,6 +7,22 @@ on:
     branches: ["main", "master"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  SING_BOX_VERSION: "1.10.7"
+  SING_BOX_DARWIN_AMD64_SHA256: "91f1d5d00def44aaa7bfe2e49f230114a8a3b250e2a37b8436a7df9ac38afd25"
+  SING_BOX_DARWIN_ARM64_SHA256: "14fc73a91a08c02c53cdbc33ec55a42494604b1912dafec6af0f18c3dfd43f66"
+  GEOIP_COMMIT: "66c864fcfe1535549e0658569cb514dbd35756ba"
+  GEOIP_SHA256: "29ed29ad2fee7a60dc1a94d73d6812a277e02aff46822689c8368be9caf45ed8"
+  GEOSITE_COMMIT: "a1acd56b4c569db733db89c6d66ab9a3423f5a8e"
+  GEOSITE_SHA256: "6ae982e6ba194cd03d0b8056fceb1751e2724f95114050c83e0054767bbe54c8"
+  PYTHON_PKG_VERSION: "3.11.9"
+  PYTHON_PKG_SHA256: "b6cfdee2571ca56ee895043ca1e7110fb78a878cee3eb0c21accb2de34d24b55"
+
 jobs:
   build-macos:
     runs-on: macos-latest
@@ -14,48 +30,106 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Download sing-box (Universal darwin binary) and rule-sets
+      - name: Download and Verify Pinned sing-box (Universal) and Rule-Sets
         run: |
-          SB_VERSION="1.10.7"
-          curl -L -o sb-amd64.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${SB_VERSION}/sing-box-${SB_VERSION}-darwin-amd64.tar.gz"
-          curl -L -o sb-arm64.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${SB_VERSION}/sing-box-${SB_VERSION}-darwin-arm64.tar.gz"
+          set -euo pipefail
+
+          download_verified() {
+            local url="$1"
+            local out="$2"
+            local expected="$3"
+            echo "Downloading $url -> $out"
+            curl -fsSL -o "$out" "$url"
+            local actual
+            actual="$(shasum -a 256 "$out" | awk '{print tolower($1)}')"
+            local want
+            want="$(echo "$expected" | tr '[:upper:]' '[:lower:]')"
+            if [ "$actual" != "$want" ]; then
+              rm -f "$out"
+              echo "SHA-256 mismatch for $out! Expected: $want, Actual: $actual" >&2
+              exit 1
+            fi
+            echo "Verified SHA-256 ($out): $actual"
+          }
+
+          download_verified \
+            "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-darwin-amd64.tar.gz" \
+            "sb-amd64.tar.gz" \
+            "${SING_BOX_DARWIN_AMD64_SHA256}"
+
+          download_verified \
+            "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-darwin-arm64.tar.gz" \
+            "sb-arm64.tar.gz" \
+            "${SING_BOX_DARWIN_ARM64_SHA256}"
+
           tar -xzf sb-amd64.tar.gz
           tar -xzf sb-arm64.tar.gz
           lipo -create \
-            "sing-box-${SB_VERSION}-darwin-amd64/sing-box" \
-            "sing-box-${SB_VERSION}-darwin-arm64/sing-box" \
+            "sing-box-${SING_BOX_VERSION}-darwin-amd64/sing-box" \
+            "sing-box-${SING_BOX_VERSION}-darwin-arm64/sing-box" \
             -output sing-box
           chmod +x sing-box
           cp -f sing-box sing-box-universal
-          rm -rf sb-amd64.tar.gz sb-arm64.tar.gz "sing-box-${SB_VERSION}-darwin-amd64" "sing-box-${SB_VERSION}-darwin-arm64"
+          rm -rf sb-amd64.tar.gz sb-arm64.tar.gz "sing-box-${SING_BOX_VERSION}-darwin-amd64" "sing-box-${SING_BOX_VERSION}-darwin-arm64"
 
-          curl -L -o geoip-cn.srs "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"
-          curl -L -o geosite-cn.srs "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
+          download_verified \
+            "https://raw.githubusercontent.com/SagerNet/sing-geoip/${GEOIP_COMMIT}/geoip-cn.srs" \
+            "geoip-cn.srs" \
+            "${GEOIP_SHA256}"
+
+          download_verified \
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/${GEOSITE_COMMIT}/geosite-cn.srs" \
+            "geosite-cn.srs" \
+            "${GEOSITE_SHA256}"
+
           file sing-box
 
-      - name: Install Python 3.11 Universal2 (x86_64 + arm64) with built-in Tcl/Tk
+      - name: Install Verified Python 3.11 Universal2 (x86_64 + arm64) with Built-in Tcl/Tk
         run: |
-          curl -L -o python-3.11.9-macos11.pkg "https://www.python.org/ftp/python/3.11.9/python-3.11.9-macos11.pkg"
-          sudo installer -pkg python-3.11.9-macos11.pkg -target /
+          set -euo pipefail
+          PKG="python-${PYTHON_PKG_VERSION}-macos11.pkg"
+          curl -fsSL -o "$PKG" "https://www.python.org/ftp/python/${PYTHON_PKG_VERSION}/${PKG}"
+          ACTUAL="$(shasum -a 256 "$PKG" | awk '{print tolower($1)}')"
+          WANT="$(echo "${PYTHON_PKG_SHA256}" | tr '[:upper:]' '[:lower:]')"
+          if [ "$ACTUAL" != "$WANT" ]; then
+            rm -f "$PKG"
+            echo "SHA-256 mismatch for $PKG! Expected: $WANT, Actual: $ACTUAL" >&2
+            exit 1
+          fi
+          echo "Verified SHA-256 ($PKG): $ACTUAL"
+          sudo installer -pkg "$PKG" -target /
+          rm -f "$PKG"
           /Library/Frameworks/Python.framework/Versions/3.11/bin/python3 --version
           file /Library/Frameworks/Python.framework/Versions/3.11/bin/python3
 
-      - name: Build Universal2 (x86_64 + arm64) macOS App with PyInstaller
+      - name: Run Security & Updater Unit Tests
         run: |
+          set -euo pipefail
+          PY_BIN="/Library/Frameworks/Python.framework/Versions/3.11/bin/python3"
+          "$PY_BIN" -m venv venv_test
+          source ./venv_test/bin/activate
+          python3 -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python3 -m unittest discover -s tests -v
+
+      - name: Build Universal2 (x86_64 + arm64) XiexieVPN.app with PyInstaller (No UPX)
+        run: |
+          set -euo pipefail
           PY_BIN="/Library/Frameworks/Python.framework/Versions/3.11/bin/python3"
           chmod +x internet.sh close.sh repair_on_login.sh sing-box
 
           # 1. Build x86_64 app bundle (supports Intel Macs & KVM macOS VM, plus Apple Silicon via Rosetta 2)
           arch -x86_64 "$PY_BIN" -m venv venv_x86
           arch -x86_64 ./venv_x86/bin/pip install --upgrade pip
-          arch -x86_64 ./venv_x86/bin/pip install pyinstaller requests pillow pysocks
+          arch -x86_64 ./venv_x86/bin/pip install -r requirements.txt
           arch -x86_64 ./venv_x86/bin/pyinstaller \
             --noconfirm \
             --clean \
+            --noupx \
             --windowed \
             --distpath dist_x86 \
             --workpath build_x86 \
-            --name "谢谢网络加速器" \
+            --name "XiexieVPN" \
             --icon "favicon.icns" \
             --add-data "favicon.icns:." \
             --add-data "favicon.ico:." \
@@ -72,14 +146,15 @@ jobs:
           # 2. Build arm64 app bundle (native Apple Silicon M1/M2/M3/M4)
           arch -arm64 "$PY_BIN" -m venv venv_arm64
           arch -arm64 ./venv_arm64/bin/pip install --upgrade pip
-          arch -arm64 ./venv_arm64/bin/pip install pyinstaller requests pillow pysocks
+          arch -arm64 ./venv_arm64/bin/pip install -r requirements.txt
           arch -arm64 ./venv_arm64/bin/pyinstaller \
             --noconfirm \
             --clean \
+            --noupx \
             --windowed \
             --distpath dist_arm64 \
             --workpath build_arm64 \
-            --name "谢谢网络加速器" \
+            --name "XiexieVPN" \
             --icon "favicon.icns" \
             --add-data "favicon.icns:." \
             --add-data "favicon.ico:." \
@@ -95,12 +170,13 @@ jobs:
 
           # 3. Merge x86_64 and arm64 app bundles into a Universal2 .app bundle
           mkdir -p dist
-          cp -a "dist_x86/谢谢网络加速器.app" "dist/谢谢网络加速器.app"
+          rm -rf "dist/XiexieVPN.app"
+          cp -a "dist_x86/XiexieVPN.app" "dist/XiexieVPN.app"
           "$PY_BIN" - << 'PYEOF'
           import os, subprocess, shutil
 
-          app_dst = "dist/谢谢网络加速器.app"
-          app_arm = "dist_arm64/谢谢网络加速器.app"
+          app_dst = "dist/XiexieVPN.app"
+          app_arm = "dist_arm64/XiexieVPN.app"
 
           for root, dirs, files in os.walk(app_dst):
               for fname in files:
@@ -122,20 +198,30 @@ jobs:
           PYEOF
 
           # Ensure sing-box inside the bundle is the fat universal binary
-          cp -f sing-box-universal "dist/谢谢网络加速器.app/Contents/Frameworks/sing-box"
-          chmod +x "dist/谢谢网络加速器.app/Contents/Frameworks/sing-box"
-          file "dist/谢谢网络加速器.app/Contents/MacOS/谢谢网络加速器"
-          file "dist/谢谢网络加速器.app/Contents/Frameworks/sing-box"
+          cp -f sing-box-universal "dist/XiexieVPN.app/Contents/Frameworks/sing-box"
+          chmod +x "dist/XiexieVPN.app/Contents/Frameworks/sing-box"
+          file "dist/XiexieVPN.app/Contents/MacOS/XiexieVPN"
+          file "dist/XiexieVPN.app/Contents/Frameworks/sing-box"
 
-      - name: Ad-hoc sign and archive macOS App
+      - name: Ad-hoc Sign, Archive, and Generate SHA256SUMS.txt
         run: |
-          codesign --force --deep --sign - "dist/谢谢网络加速器.app"
-          ditto -c -k --sequesterRsrc --keepParent "dist/谢谢网络加速器.app" "dist/XieXieVPN-mac.zip"
-          ls -lh "dist/XieXieVPN-mac.zip"
+          set -euo pipefail
+          mkdir -p release-artifacts
+          codesign --force --deep --sign - "dist/XiexieVPN.app"
+          ditto -c -k --sequesterRsrc --keepParent "dist/XiexieVPN.app" "release-artifacts/XieXieVPN-mac.zip"
+          (cd release-artifacts && shasum -a 256 XieXieVPN-mac.zip > SHA256SUMS.txt)
+          ls -lh release-artifacts/
+          cat release-artifacts/SHA256SUMS.txt
 
-      - name: Upload artifact
+      - name: Attest Build Provenance (SLSA)
+        if: github.event_name != 'pull_request'
+        uses: actions/attest@v4
+        with:
+          subject-path: 'release-artifacts/*'
+
+      - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: XieXieVPN-mac
-          path: dist/XieXieVPN-mac.zip
+          name: xiexievpn-macos
+          path: release-artifacts/*
           retention-days: 30

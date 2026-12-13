@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-import tkinter as tk
-from tkinter import messagebox, Menu, ttk
+try:
+    import tkinter as tk
+    from tkinter import messagebox, Menu, ttk
+except ImportError:
+    tk = None
+    messagebox = None
+    Menu = None
+    ttk = None
 import subprocess
 import os
 import sys
+import hashlib
+import hmac
 import requests
 from requests.adapters import HTTPAdapter
 import json
@@ -37,6 +45,14 @@ API_ENDPOINTS = [
     "https://payapi.xiexievpn.com",
     "https://vvv.xiexievpn.com"
 ]
+ALLOWED_UPDATE_HOSTS = frozenset({
+    "xiexievpn.com",
+    "www.xiexievpn.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+ALLOWED_GITHUB_OWNER = "xiexievpn"
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 proxy_state = 0
 is_manual_switching = False
@@ -57,6 +73,7 @@ lock_file_handle = None
 _singbox_prepare_lock = threading.Lock()
 _cleanup_lock = threading.RLock()
 _shutdown_cleanup_done = False
+_expired_notice_shown = False
 
 try:
     from PIL import Image, ImageTk
@@ -366,16 +383,26 @@ def load_language():
     if "protocol_auto" not in lang_data:
         lang_data["protocol_auto"] = "Auto"
     msgs = lang_data.get("messages", {})
-    if "speed_testing" not in msgs:
-        msgs["speed_testing"] = "Speed testing..."
-    if "speed_test_failed" not in msgs:
-        msgs["speed_test_failed"] = "Speed test failed"
-    if "degrading" not in msgs:
-        msgs["degrading"] = "Network blocked, smart fallback..."
-    if "repairing_network" not in msgs:
-        msgs["repairing_network"] = "Resetting system network..."
-    if "repair_failed" not in msgs:
-        msgs["repair_failed"] = "Network self-repair failed. Startup will continue."
+    default_msgs = {
+        "speed_testing": "Speed testing...",
+        "speed_test_failed": "Speed test failed",
+        "degrading": "Network blocked, smart fallback...",
+        "repairing_network": "Resetting system network...",
+        "repair_failed": "Network self-repair failed. Startup will continue.",
+        "update_available": "Update Available",
+        "update_required": "Update Required",
+        "force_update_msg": "An important update is required to continue.\nClick Yes to download, verify, and install now, or No to exit.",
+        "optional_update_msg": "A new version is available. Download and verify it now?",
+        "updating": "Downloading and verifying update...",
+        "download_failed": "Update download or integrity check failed",
+        "update_blocked_url": "Blocked untrusted update download URL for your security.\nPlease download manually from https://xiexievpn.com.",
+        "update_missing_sha256": "Update manifest is missing a valid SHA-256 checksum. Automatic update was blocked for security.",
+        "update_sha256_mismatch": "Downloaded update failed SHA-256 verification and was deleted.",
+        "version_label": "Version",
+    }
+    for k, v in default_msgs.items():
+        if k not in msgs:
+            msgs[k] = v
     lang_data["messages"] = msgs
 
 
@@ -431,6 +458,99 @@ def compare_versions(version1, version2):
         return 0
 
 
+def is_allowed_update_url(url):
+    """Strictly validate update URLs against the trusted HTTPS domain/prefix allowlist."""
+    if not isinstance(url, str) or not url:
+        return False
+    if url != url.strip():
+        return False
+    if "\\" in url or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except Exception:
+        return False
+
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+
+    host = (parsed.hostname or "").lower()
+    if not host or host.endswith("."):
+        return False
+
+    raw_path = parsed.path or ""
+    if not raw_path.startswith("/") or len(raw_path) <= 1:
+        return False
+    unquoted_path = urllib.parse.unquote(raw_path)
+    if "\\" in unquoted_path or any(ord(ch) <= 31 or ord(ch) == 127 for ch in unquoted_path):
+        return False
+
+    raw_segments = [seg for seg in raw_path.split("/") if seg]
+    decoded_segments = [seg for seg in unquoted_path.split("/") if seg]
+    if any(seg in (".", "..") for seg in raw_segments) or any(seg in (".", "..") for seg in decoded_segments):
+        return False
+
+    if host in ALLOWED_UPDATE_HOSTS:
+        return True
+    if host == "github.com":
+        return (
+            len(raw_segments) >= 2
+            and len(decoded_segments) >= 2
+            and raw_segments[0].lower() == ALLOWED_GITHUB_OWNER
+            and decoded_segments[0].lower() == ALLOWED_GITHUB_OWNER
+        )
+    return False
+
+
+def resolve_allowed_redirect(current_url, location):
+    """Resolve an HTTP redirect Location header and verify it stays within the allowlist."""
+    if not isinstance(location, str) or not location.strip():
+        return None
+    next_url = urllib.parse.urljoin(current_url, location.strip())
+    if not is_allowed_update_url(next_url):
+        return None
+    return next_url
+
+
+def is_valid_sha256_hex(value):
+    return isinstance(value, str) and bool(SHA256_HEX_RE.fullmatch(value.strip()))
+
+
+def compute_file_sha256(local_path):
+    digest = hashlib.sha256()
+    with open(local_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def verify_file_sha256(local_path, expected_sha256):
+    """Verify SHA-256 digest of a downloaded file; fails closed on missing/malformed/mismatched hash."""
+    if not is_valid_sha256_hex(expected_sha256):
+        return False, "missing_or_invalid_sha256", ""
+    if not local_path or not os.path.isfile(local_path):
+        return False, "file_missing", ""
+    try:
+        actual = compute_file_sha256(local_path)
+    except Exception:
+        return False, "read_error", ""
+    expected = expected_sha256.strip().lower()
+    if hmac.compare_digest(actual, expected):
+        return True, "ok", actual
+    return False, "sha256_mismatch", actual
+
+
 def _validate_zip_file(local_path, expected_size=None):
     try:
         if not os.path.exists(local_path):
@@ -438,7 +558,7 @@ def _validate_zip_file(local_path, expected_size=None):
         actual_size = os.path.getsize(local_path)
         if expected_size and actual_size != expected_size:
             return False
-        if actual_size < 512 * 1024:
+        if actual_size < 64 * 1024:
             return False
         with open(local_path, 'rb') as f:
             return f.read(4) == b'PK\x03\x04'
@@ -446,7 +566,46 @@ def _validate_zip_file(local_path, expected_size=None):
         return False
 
 
-def download_file(url, local_path, progress_callback=None):
+def _safe_extract_zip(zip_path, extract_dir):
+    base_real = os.path.realpath(extract_dir)
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        for member in zf.infolist():
+            dest_real = os.path.realpath(os.path.join(extract_dir, member.filename))
+            if dest_real != base_real and not dest_real.startswith(base_real + os.sep):
+                raise RuntimeError(f"Unsafe zip entry path: {member.filename}")
+        zf.extractall(extract_dir)
+
+
+def _resolve_download_url(session, start_url, no_proxy, max_redirects=5):
+    """Follow HTTP redirects manually, enforcing the HTTPS allowlist at every hop."""
+    if not is_allowed_update_url(start_url):
+        return None
+    current_url = start_url
+    for _ in range(max_redirects):
+        with session.get(
+            current_url,
+            headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
+            stream=True,
+            timeout=(8, 15),
+            proxies=no_proxy,
+            allow_redirects=False
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                next_url = resolve_allowed_redirect(current_url, resp.headers.get("Location"))
+                if not next_url:
+                    return None
+                current_url = next_url
+                continue
+            return current_url
+    return None
+
+
+def download_file(url, local_path, progress_callback=None, expected_sha256=None):
+    if not is_allowed_update_url(url):
+        return False
+    if expected_sha256 is not None and not is_valid_sha256_hex(expected_sha256):
+        return False
+
     no_proxy = {"http": None, "https": None}
     chunk_span = 2 * 1024 * 1024
     read_block = 65536
@@ -456,18 +615,40 @@ def download_file(url, local_path, progress_callback=None):
     session.trust_env = False
     adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
     session.mount("https://", adapter)
-    session.mount("http://", adapter)
+
+    def _cleanup_partial():
+        try:
+            if os.path.exists(local_path):
+                os.remove(local_path)
+        except Exception:
+            pass
+
+    def _post_verify(expected_size=None):
+        if not _validate_zip_file(local_path, expected_size=expected_size):
+            _cleanup_partial()
+            return False
+        if expected_sha256 is not None:
+            ok_hash, _, _ = verify_file_sha256(local_path, expected_sha256)
+            if not ok_hash:
+                _cleanup_partial()
+                return False
+        return True
 
     try:
+        resolved_url = _resolve_download_url(session, url, no_proxy)
+        if not resolved_url or not is_allowed_update_url(resolved_url):
+            return False
+
         total_size = 0
         supports_range = False
         try:
             with session.get(
-                url,
+                resolved_url,
                 headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
                 stream=True,
                 timeout=(8, 15),
-                proxies=no_proxy
+                proxies=no_proxy,
+                allow_redirects=False
             ) as probe:
                 if probe.status_code == 206:
                     cr = probe.headers.get("Content-Range", "")
@@ -504,14 +685,15 @@ def download_file(url, local_path, progress_callback=None):
                             buf = bytearray()
                             try:
                                 with session.get(
-                                    url,
+                                    resolved_url,
                                     headers={
                                         "Range": f"bytes={start}-{end}",
                                         "Accept-Encoding": "identity"
                                     },
                                     stream=True,
                                     timeout=(8, 25),
-                                    proxies=no_proxy
+                                    proxies=no_proxy,
+                                    allow_redirects=False
                                 ) as resp:
                                     if resp.status_code != 206:
                                         raise RuntimeError(f"HTTP {resp.status_code}")
@@ -551,25 +733,22 @@ def download_file(url, local_path, progress_callback=None):
                         for fut in futures:
                             fut.result()
 
-                if _validate_zip_file(local_path, total_size):
+                if _post_verify(expected_size=total_size):
                     return True
             except Exception:
-                try:
-                    if os.path.exists(local_path):
-                        os.remove(local_path)
-                except Exception:
-                    pass
+                _cleanup_partial()
 
         for attempt in range(2):
             try:
                 if progress_callback:
                     progress_callback(0, 0)
                 with session.get(
-                    url,
+                    resolved_url,
                     headers={"Accept-Encoding": "identity"},
                     stream=True,
                     timeout=(10, 30),
-                    proxies=no_proxy
+                    proxies=no_proxy,
+                    allow_redirects=False
                 ) as response:
                     response.raise_for_status()
                     expected_len = int(response.headers.get("Content-Length") or 0)
@@ -582,19 +761,29 @@ def download_file(url, local_path, progress_callback=None):
                             cur_dl += len(chunk)
                             if progress_callback:
                                 progress_callback(cur_dl, expected_len)
-                if _validate_zip_file(local_path, expected_len if expected_len > 0 else None):
+                if _post_verify(expected_size=expected_len if expected_len > 0 else None):
                     return True
             except Exception:
-                try:
-                    if os.path.exists(local_path):
-                        os.remove(local_path)
-                except Exception:
-                    pass
+                _cleanup_partial()
                 if attempt == 0:
                     time.sleep(1)
         return False
     finally:
         session.close()
+
+
+def _exit_for_mandatory_update():
+    try:
+        cleanup_proxy_silent(final=True)
+    except Exception:
+        pass
+    try:
+        if window is not None:
+            window.destroy()
+    except Exception:
+        pass
+    release_single_instance_lock()
+    sys.exit(0)
 
 
 def check_for_updates():
@@ -607,8 +796,10 @@ def check_for_updates():
             f"https://xiexievpn.com/{lang_dir}/macos/version.json",
             "https://xiexievpn.com/cn/macos/version.json"
         ):
+            if not is_allowed_update_url(check_url):
+                continue
             try:
-                response = session.get(check_url, timeout=5, proxies=no_proxy)
+                response = session.get(check_url, timeout=5, proxies=no_proxy, allow_redirects=False)
                 if response.status_code == 200:
                     update_info = response.json()
                     latest_version = update_info.get("version", "0.0.0")
@@ -627,18 +818,25 @@ def check_for_updates():
     return None
 
 
-def download_and_replace(download_url=None):
+def download_and_replace(download_url, expected_sha256, is_force=False):
+    """Download, verify SHA-256 (fail-closed), and replace macOS XiexieVPN.app bundle."""
     global is_updating
+    if not is_allowed_update_url(download_url):
+        if messagebox is not None:
+            messagebox.showerror(get_text("app_title"), get_message("update_blocked_url"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+    if not is_valid_sha256_hex(expected_sha256):
+        if messagebox is not None:
+            messagebox.showerror(get_text("app_title"), get_message("update_missing_sha256"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+
     is_updating = True
-    target_url = download_url or "https://xiexievpn.com/cn/macos/XieXieVPN-mac.zip"
-    candidate_urls = [target_url]
-    for backup_url in (
-        "https://xiexievpn.com/cn/macos/XieXieVPN-mac.zip",
-        "https://xiexievpn.com/en/macos/XieXieVPN-mac.zip",
-        "https://github.com/xiexievpn/macos/releases/latest/download/XieXieVPN-mac.zip"
-    ):
-        if backup_url not in candidate_urls:
-            candidate_urls.append(backup_url)
+    target_url = download_url.strip()
+    expected_hash = expected_sha256.strip().lower()
 
     temp_dir = tempfile.mkdtemp(prefix="xiexievpn_mac_update_")
     temp_path = os.path.join(temp_dir, 'XieXieVPN-mac.zip')
@@ -673,13 +871,12 @@ def download_and_replace(download_url=None):
 
         def worker():
             try:
-                for u in candidate_urls:
-                    state["downloaded"] = 0
-                    state["total"] = 0
-                    state["start_time"] = time.time()
-                    if download_file(u, temp_path, progress_callback=on_progress):
-                        state["ok"] = True
-                        break
+                state["ok"] = download_file(
+                    target_url,
+                    temp_path,
+                    progress_callback=on_progress,
+                    expected_sha256=expected_hash
+                )
             except Exception:
                 state["ok"] = False
             finally:
@@ -700,7 +897,23 @@ def download_and_replace(download_url=None):
                     shutil.rmtree(temp_dir, ignore_errors=True)
                 except Exception:
                     pass
-                messagebox.showerror("Error", get_message("download_failed"))
+                messagebox.showerror(get_text("app_title"), get_message("download_failed"))
+                if is_force:
+                    _exit_for_mandatory_update()
+                return
+
+            # Defense-in-depth SHA-256 verification right before unpacking and replacing the app bundle.
+            verified_ok, reason, _ = verify_file_sha256(temp_path, expected_hash)
+            if not verified_ok:
+                is_updating = False
+                try:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                except Exception:
+                    pass
+                err_key = "update_sha256_mismatch" if reason == "sha256_mismatch" else "download_failed"
+                messagebox.showerror(get_text("app_title"), get_message(err_key))
+                if is_force:
+                    _exit_for_mandatory_update()
                 return
 
             try:
@@ -714,8 +927,7 @@ def download_and_replace(download_url=None):
                 os.makedirs(extract_dir, exist_ok=True)
                 res = subprocess.run(["ditto", "-x", "-k", temp_path, extract_dir], capture_output=True)
                 if res.returncode != 0:
-                    with zipfile.ZipFile(temp_path, 'r') as zf:
-                        zf.extractall(extract_dir)
+                    _safe_extract_zip(temp_path, extract_dir)
 
                 new_app_path = None
                 for root_dir, dirs, _ in os.walk(extract_dir):
@@ -776,7 +988,13 @@ def download_and_replace(download_url=None):
                 sys.exit(0)
             except Exception as e:
                 is_updating = False
+                try:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                except Exception:
+                    pass
                 messagebox.showerror("Error", f"Update failed: {e}")
+                if is_force:
+                    _exit_for_mandatory_update()
 
         def poll_progress():
             dl = state["downloaded"]
@@ -803,27 +1021,57 @@ def download_and_replace(download_url=None):
         download_window.after(150, poll_progress)
     except Exception as e:
         is_updating = False
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception:
+            pass
         messagebox.showerror("Error", f"Update failed: {e}")
+        if is_force:
+            _exit_for_mandatory_update()
 
 
 def show_update_dialog(update_info):
     global is_updating
-    if is_updating:
+    if is_updating or not isinstance(update_info, dict):
         return
     update_type = update_info.get("updateType", "optional")
-    version = update_info.get("version")
+    is_force = (update_type == "force")
+    version = update_info.get("version", "")
     notes = update_info.get("releaseNotes", "")
     download_url = (
         update_info.get("downloadUrl")
         or update_info.get("mac_url")
-        or "https://xiexievpn.com/cn/macos/XieXieVPN-mac.zip"
+        or ""
+    ).strip()
+    # Fail closed: version.json MUST provide a valid 64-char hex SHA-256 matching XieXieVPN-mac.zip.
+    expected_sha256 = (update_info.get("sha256") or "").strip()
+
+    if not is_allowed_update_url(download_url):
+        messagebox.showerror(get_text("app_title"), get_message("update_blocked_url"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+
+    if not is_valid_sha256_hex(expected_sha256):
+        messagebox.showerror(get_text("app_title"), get_message("update_missing_sha256"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+
+    host = (urllib.parse.urlsplit(download_url).hostname or "").lower()
+    title = get_message("update_required") if is_force else get_message("update_available")
+    prompt_header = get_message("force_update_msg") if is_force else get_message("optional_update_msg")
+    body = (
+        f"{prompt_header}\n\n"
+        f"{get_message('version_label')}: {version}\n"
+        f"Source: {host}\n"
+        f"SHA-256: {expected_sha256[:16].lower()}...\n\n"
+        f"{notes}"
     )
-    if update_type == "force":
-        messagebox.showinfo(get_message("update_required"), f"{get_message('force_update_msg')}\n\n{version}\n\n{notes}")
-        download_and_replace(download_url)
-    else:
-        if messagebox.askyesno(get_message("update_available"), f"{get_message('optional_update_msg')}\n\n{version}\n\n{notes}"):
-            download_and_replace(download_url)
+    if messagebox.askyesno(title, body):
+        download_and_replace(download_url, expected_sha256, is_force=is_force)
+    elif is_force:
+        _exit_for_mandatory_update()
 
 
 AUTOSTART_FILE = get_persistent_path("autostart_state.txt")
@@ -1348,14 +1596,65 @@ def parse_and_write_config_async(links_text, callback=None, skip_speed_test=Fals
     threading.Thread(target=task, daemon=True).start()
 
 
+def _is_expired_response(resp, is_sub=False):
+    if resp is None or getattr(resp, "status_code", None) != 403:
+        return False
+    if is_sub:
+        return "subscription expired" in (getattr(resp, "text", "") or "").lower()
+    try:
+        msg = str((resp.json() or {}).get("message", "")).lower()
+        return "expired" in msg
+    except Exception:
+        return "access expired" in (getattr(resp, "text", "") or "").lower()
+
+
+def _handle_session_expired_on_ui():
+    global proxy_state, pending_autostart, _expired_notice_shown
+    pending_autostart = False
+    if proxy_state == 1 or has_mac_network_residue():
+        try:
+            run_mac_script("close.sh")
+        except Exception:
+            pass
+    proxy_state = 0
+    try:
+        if 'btn_close_proxy' in globals() and btn_close_proxy:
+            btn_close_proxy.config(state="disabled")
+        if 'btn_general_proxy' in globals() and btn_general_proxy:
+            btn_general_proxy.config(state="normal")
+        if 'protocol_label' in globals() and protocol_label:
+            protocol_label.config(text=get_message("expired"), fg="red")
+    except Exception:
+        pass
+    if not _expired_notice_shown:
+        _expired_notice_shown = True
+        try:
+            messagebox.showwarning(get_text("app_title"), get_message("expired"))
+        except Exception:
+            pass
+
+
+def _notify_session_expired():
+    if window is not None:
+        try:
+            window.after(0, _handle_session_expired_on_ui)
+            return
+        except Exception:
+            pass
+    _handle_session_expired_on_ui()
+
+
 def fetch_subscription(uuid, from_watchdog=False):
     global current_region
 
     def task():
-        global current_region, current_protocol, penalized_protocol, penalty_until
+        global current_region, current_protocol, penalized_protocol, penalty_until, _expired_notice_shown
         links_text = ""
         prev_region = current_region
         region_changed = False
+        sub_expired = False
+        userinfo_expired = False
+        userinfo_ok = False
 
         try:
             with create_direct_session() as session:
@@ -1366,12 +1665,16 @@ def fetch_subscription(uuid, from_watchdog=False):
                 )
             if resp.status_code == 200:
                 links_text = resp.text.strip()
+            elif _is_expired_response(resp, is_sub=True):
+                sub_expired = True
         except Exception:
             pass
 
         try:
             response = post_api_with_failover("/getuserinfo", {"code": uuid}, timeouts=(7, 10))
             if response.status_code == 200:
+                userinfo_ok = True
+                _expired_notice_shown = False
                 data = response.json()
                 zone = data.get("zone", "")
                 v2rayurl = data.get("v2rayurl", "")
@@ -1405,10 +1708,17 @@ def fetch_subscription(uuid, from_watchdog=False):
                     if window:
                         window.after(3000, lambda: fetch_subscription(uuid, from_watchdog=from_watchdog))
                     return
+            elif _is_expired_response(response, is_sub=False):
+                userinfo_expired = True
         except Exception:
             pass
 
+        if userinfo_expired or (sub_expired and not userinfo_ok):
+            _notify_session_expired()
+            return
+
         if links_text:
+            _expired_notice_shown = False
             if from_watchdog and get_single_vless_link(links_text):
                 penalized_protocol = None
                 penalty_until = 0
@@ -1443,7 +1753,10 @@ REGIONS = [
 ]
 
 
-class RegionSelector(tk.Toplevel):
+_ToplevelBase = tk.Toplevel if tk is not None else object
+
+
+class RegionSelector(_ToplevelBase):
     def __init__(self, parent, current_zone, uuid):
         super().__init__(parent)
         self.parent = parent
@@ -1543,6 +1856,14 @@ class RegionSelector(tk.Toplevel):
         if self.was_vpn_on:
             try:
                 run_mac_script("close.sh")
+            except Exception:
+                pass
+            proxy_state = 0
+            try:
+                if 'btn_close_proxy' in globals() and btn_close_proxy:
+                    btn_close_proxy.config(state="disabled")
+                if 'btn_general_proxy' in globals() and btn_general_proxy:
+                    btn_general_proxy.config(state="normal")
             except Exception:
                 pass
 
@@ -2099,8 +2420,9 @@ def connection_watchdog_thread(uuid):
 
 
 def show_main_window(uuid):
-    global window, btn_general_proxy, btn_close_proxy, chk_autostart, current_uuid, region_label, protocol_label, login_repair_done
+    global window, btn_general_proxy, btn_close_proxy, chk_autostart, current_uuid, region_label, protocol_label, login_repair_done, _expired_notice_shown
     current_uuid = uuid
+    _expired_notice_shown = False
     window = tk.Tk()
     window.title(get_text("app_title"))
     window.geometry("300x360")

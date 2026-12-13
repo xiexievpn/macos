@@ -1,12 +1,13 @@
-# 谢谢网络加速器 (XieXie VPN macOS Client)
+# XiexieVPN (macOS Client)
 
-## 本地打包命令
+## Local Build Command
 ```bash
 pyinstaller \
   --noconfirm \
   --clean \
+  --noupx \
   --windowed \
-  --name "谢谢网络加速器" \
+  --name "XiexieVPN" \
   --icon "favicon.icns" \
   --add-data "favicon.icns:." \
   --add-data "favicon.ico:." \
@@ -20,3 +21,5 @@ pyinstaller \
   --add-data "flags:flags" \
   main_macos.py
 ```
+
+The built bundle is `dist/XiexieVPN.app`, archived for release as `XieXieVPN-mac.zip`.
