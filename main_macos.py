@@ -39,7 +39,7 @@ import re
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-CURRENT_VERSION = "1.0.13"
+CURRENT_VERSION = "1.0.14"
 SUB_DOMAIN = "sub.xiexievpn.com"
 API_ENDPOINTS = [
     "https://payapi.xiexievpn.com",
