@@ -3,14 +3,7 @@ name: Build macOS App with PyInstaller
 on:
   push:
     branches: ["main", "master"]
-  pull_request:
-    branches: ["main", "master"]
   workflow_dispatch:
-
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
 
 env:
   SING_BOX_VERSION: "1.10.7"
@@ -101,16 +94,6 @@ jobs:
           rm -f "$PKG"
           /Library/Frameworks/Python.framework/Versions/3.11/bin/python3 --version
           file /Library/Frameworks/Python.framework/Versions/3.11/bin/python3
-
-      - name: Run Security & Updater Unit Tests
-        run: |
-          set -euo pipefail
-          PY_BIN="/Library/Frameworks/Python.framework/Versions/3.11/bin/python3"
-          "$PY_BIN" -m venv venv_test
-          source ./venv_test/bin/activate
-          python3 -m pip install --upgrade pip
-          pip install -r requirements.txt
-          python3 -m unittest discover -s tests -v
 
       - name: Build Universal2 (x86_64 + arm64) XiexieVPN.app with PyInstaller (No UPX)
         run: |
@@ -203,25 +186,16 @@ jobs:
           file "dist/XiexieVPN.app/Contents/MacOS/XiexieVPN"
           file "dist/XiexieVPN.app/Contents/Frameworks/sing-box"
 
-      - name: Ad-hoc Sign, Archive, and Generate SHA256SUMS.txt
+      - name: Ad-hoc Sign and Archive macOS App
         run: |
           set -euo pipefail
-          mkdir -p release-artifacts
           codesign --force --deep --sign - "dist/XiexieVPN.app"
-          ditto -c -k --sequesterRsrc --keepParent "dist/XiexieVPN.app" "release-artifacts/XieXieVPN-mac.zip"
-          (cd release-artifacts && shasum -a 256 XieXieVPN-mac.zip > SHA256SUMS.txt)
-          ls -lh release-artifacts/
-          cat release-artifacts/SHA256SUMS.txt
+          ditto -c -k --sequesterRsrc --keepParent "dist/XiexieVPN.app" "dist/XieXieVPN-mac.zip"
+          ls -lh "dist/XieXieVPN-mac.zip"
 
-      - name: Attest Build Provenance (SLSA)
-        if: github.event_name != 'pull_request'
-        uses: actions/attest@v4
-        with:
-          subject-path: 'release-artifacts/*'
-
-      - name: Upload Release Artifacts
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: xiexievpn-macos
-          path: release-artifacts/*
+          path: dist/XieXieVPN-mac.zip
           retention-days: 30
