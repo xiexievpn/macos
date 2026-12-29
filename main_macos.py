@@ -39,7 +39,7 @@ import re
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-CURRENT_VERSION = "1.0.15"
+CURRENT_VERSION = "1.0.16"
 SUB_DOMAIN = "sub.xiexievpn.com"
 API_ENDPOINTS = [
     "https://payapi.xiexievpn.com",
@@ -1196,7 +1196,7 @@ def generate_singbox_config(proxy_outbound):
                 "listen": "127.0.0.1",
                 "listen_port": 10808,
                 "sniff": True,
-                "sniff_override_destination": True
+                "sniff_override_destination": False
             },
             {
                 "type": "mixed",
@@ -1204,7 +1204,7 @@ def generate_singbox_config(proxy_outbound):
                 "listen": "127.0.0.1",
                 "listen_port": 1080,
                 "sniff": True,
-                "sniff_override_destination": True
+                "sniff_override_destination": False
             }
         ],
         "outbounds": [
@@ -1529,6 +1529,15 @@ def parse_and_write_config_async(links_text, callback=None, skip_speed_test=Fals
             return
 
         if not force_restart and best_node["url"] == current_node_url and config_ready:
+            if callback and window:
+                window.after(0, lambda: callback(True))
+            return
+        if force_restart and best_node["url"] == current_node_url and config_ready and proxy_state == 1 and is_mac_vpn_core_healthy():
+            if 'protocol_label' in globals() and protocol_label and window:
+                def _restore_label():
+                    p_text = "VLESS ⚡" if current_protocol == "vless" else "HY2 🚀"
+                    protocol_label.config(text=f"{get_text('protocol_label')}: {p_text}", fg="green")
+                window.after(0, _restore_label)
             if callback and window:
                 window.after(0, lambda: callback(True))
             return
@@ -2377,12 +2386,53 @@ def on_closing():
     window.destroy()
 
 
+PROXY_PROBE_URLS = (
+    "http://cp.cloudflare.com/generate_204",
+    "http://www.gstatic.com/generate_204",
+)
+DIRECT_PROBE_URLS = (
+    "http://connect.rom.miui.com/generate_204",
+    "https://www.baidu.com",
+)
+WATCHDOG_FAIL_THRESHOLD = 4
+
+
+def is_mac_vpn_core_healthy():
+    if not _has_mac_singbox_process():
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", 1080), timeout=0.5):
+            return True
+    except Exception:
+        return False
+
+
 def check_proxy_connectivity():
     proxies = {'http': 'http://127.0.0.1:1080', 'https': 'http://127.0.0.1:1080'}
     try:
         with create_direct_session() as session:
-            if session.get("http://cp.cloudflare.com/generate_204", proxies=proxies, timeout=5).status_code == 204:
-                return True
+            for probe_url in PROXY_PROBE_URLS:
+                try:
+                    if session.get(probe_url, proxies=proxies, timeout=5).status_code == 204:
+                        return True
+                except Exception:
+                    continue
+        return False
+    except Exception:
+        return False
+
+
+def check_direct_connectivity():
+    no_proxy = {"http": None, "https": None}
+    try:
+        with create_direct_session() as session:
+            for probe_url in DIRECT_PROBE_URLS:
+                try:
+                    resp = session.get(probe_url, proxies=no_proxy, timeout=4, allow_redirects=False)
+                    if 200 <= resp.status_code < 500:
+                        return True
+                except Exception:
+                    continue
         return False
     except Exception:
         return False
@@ -2392,18 +2442,28 @@ def connection_watchdog_thread(uuid):
     global proxy_state, window, is_manual_switching, current_protocol
     global penalized_protocol, penalty_until
 
+    fail_count = 0
     while True:
-        time.sleep(10)
+        time.sleep(10 if fail_count == 0 else 8)
 
-        if is_manual_switching:
+        if is_manual_switching or proxy_state != 1:
+            fail_count = 0
             continue
 
-        if proxy_state == 1:
-            if not check_proxy_connectivity():
-                time.sleep(1.5)
-                if not check_proxy_connectivity():
-                    fetch_subscription(uuid, from_watchdog=True)
-                    time.sleep(15)
+        if check_proxy_connectivity():
+            fail_count = 0
+            continue
+
+        fail_count += 1
+        if fail_count < WATCHDOG_FAIL_THRESHOLD:
+            continue
+
+        fail_count = 0
+        if not check_direct_connectivity():
+            continue
+
+        fetch_subscription(uuid, from_watchdog=True)
+        time.sleep(15)
 
 
 def show_main_window(uuid):
